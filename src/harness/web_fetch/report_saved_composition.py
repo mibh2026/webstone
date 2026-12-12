@@ -1236,6 +1236,7 @@ def composition_model(output, spec, snapshots):
     from harness.web_fetch.report_saved_matrix import _case_identity, _totals
     providers, rows, cases, suites, families = [], [], {}, None, None
     execution_settings = []
+    method_registry = {}
     expected_population = None
     for snapshot in snapshots:
         if snapshot['path'] != 'evidence/saved-reports/' + safe_identifier(snapshot['id']):
@@ -1264,6 +1265,8 @@ def composition_model(output, spec, snapshots):
         providers.extend(model['providers'])
         paths = {name: snapshot['path'] + '/' + name for name in audit['files']}
         retained = {provider['id'] for provider in model['providers']}
+        method_registry.update({name: deepcopy(value) for name, value in model.get('method_registry', {}).items()
+                                if name in retained})
         execution_settings.extend(_project([group for group in model.get('execution_settings', [])
                                             if group['provider'] in retained], paths))
         population = set()
@@ -1297,6 +1300,8 @@ def composition_model(output, spec, snapshots):
                   source_bindings=[{'name': s['id'], 'sha256': s['sha256']} for s in snapshots],
                   scores_changed=any(row.get('score_revision') or row.get('source_score_revision') for row in rows))
     result['execution_settings'] = execution_settings
+    if method_registry:
+        result['method_registry'] = method_registry
     if 'report_families' in spec or families is not None:
         result['report_families'] = spec.get('report_families', families)
     for key in ('scope_notes', 'ranking'):

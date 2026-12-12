@@ -553,6 +553,11 @@ def _load_saved_matrix(spec_path, approved_policies=None):
         return ids
 
     providers = registry(spec['providers'])
+    if 'method_registry' in spec:
+        methods = spec['method_registry']
+        if not isinstance(methods, dict) or not set(methods) <= set(providers):
+            raise ValueError('Method registry must identify selected participants only')
+        _require_public_json(methods, label='Method registry')
     suites = registry(spec['suites'])
     cases = {}
     bind(spec_path)
@@ -1684,6 +1689,82 @@ def build_saved_matrix(spec_path: Path, output: Path) -> Path:
         return output / entry.relative_to(staged)
 
 
+def _headless_retry_scoring_record(source, record, call, case):
+    """Recover a historical Markdown call only from its own bound response/log.
+
+    Do not borrow title, redirect, language or metadata from the final call.
+    The native envelope or exact stdout supplies the answer, while the public
+    call log supplies response identity and deadline observations.
+    """
+    from lexbench_webfetch.scoring import score_attempt, load_list_reference
+    def reject():
+        raise ValueError('Headless retry lacks reproducible native scoring inputs')
+    def read(binding):
+        raw = contained_path(source, binding['path'], reject_symlinks=True).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != binding['sha256']:
+            reject()
+        return raw
+    if not call.get('call_log') or case.get('task_kind', 'body') not in {'body', 'structure'}:
+        reject()
+    log = json.loads(read(call['call_log']))
+    answer = read({'path': call['artifact_path'], 'sha256': call['content_sha256']})
+    if (log.get('output', {}).get('sha256') != call['content_sha256']
+            or log.get('timing', {}).get('elapsed_ms') != call['elapsed_ms']
+            or log.get('response', {}).get('status_code') != call.get('status_code')
+            or log.get('identity', {}).get('case_id') != record['case_id']
+            or log.get('identity', {}).get('provider') != record['provider']
+            or log.get('request', {}).get('route') != record.get('provider_type', 'headless_markdown')):
+        reject()
+    # This route returns either a native Markdown envelope or literal native
+    # Markdown. Other auxiliary artifacts cannot establish that route.
+    auxiliary = [(name, digest) for name, digest in call.get('artifact_sha256', {}).items()
+                 if name.endswith('.bin')]
+    if len(auxiliary) > 1:
+        reject()
+    if not auxiliary and (log.get('capture', {}).get('process_stdout') != 'bound_as_output'
+                          or record.get('provider_metadata', {}).get('native_metadata')):
+        reject()
+    raw = (read(dict(path=auxiliary[0][0], sha256=auxiliary[0][1]))
+           if auxiliary else answer)
+    title = None
+    final_url = log.get('response', {}).get('final_url')
+    if raw != answer:
+        try:
+            envelope = json.loads(raw)
+        except (ValueError, UnicodeError):
+            reject()
+        if (not isinstance(envelope, dict) or not isinstance(envelope.get('content'), str)
+                or envelope['content'].encode('utf-8') != answer
+                or envelope.get('url', envelope.get('final_url')) != final_url):
+            reject()
+        title = envelope.get('title')
+        if title is not None and not isinstance(title, str):
+            reject()
+    options = dict(ok=call['ok'], status_code=call.get('status_code'),
+                   title=title, final_url=final_url,
+                   list_reference=load_list_reference(case, source),
+                   previous_metrics={key:log['timing'][key] for key in
+                                     ('deadline_overrun', 'deadline_budget_ms')
+                                     if key in log.get('timing', {})})
+    variants = [{}]
+    if any(key in case for key in ('target_language', 'expected_document_language',
+                                   'expected_document_language_present')):
+        expected = case.get('expected_document_language') or case.get('target_language')
+        variants.extend({'document_language':language} for language in
+                        dict.fromkeys(('', expected, '__unmatched_language__'))
+                        if language is not None)
+    metrics = None
+    for metadata in variants:
+        current = score_attempt(case, answer, metadata=metadata, **options)
+        if (not task_measured(current, case.get('task_kind', 'body'))
+                or task_passed(call['ok'], current, case.get('task_kind', 'body')) is not call.get('task_pass')):
+            reject()
+        metrics = metrics or current
+    return {**call, 'title':title, 'final_url':final_url,
+            'provider_metadata':{}, 'metrics':metrics,
+            '_public_acceptance_variants':variants}
+
+
 def _native_retry_scoring_record(source, record, call, case, approved_policies=None):
     """Replay missing text-only retry inputs from its frozen native evidence.
 
@@ -1700,6 +1781,8 @@ def _native_retry_scoring_record(source, record, call, case, approved_policies=N
     if (record['metrics'].get('scoring_source_sha256') != SCORING_SOURCE_SHA256
             or case.get('task_kind') == 'file'):
         reject()
+    if record.get('provider_type') in {'headless_markdown', 'headless_html'}:
+        return _headless_retry_scoring_record(source, record, call, case)
     receipt = call.get('native_route_receipt', {})
     policy = receipt.get('answer_selection_policy')
     if not policy or receipt.get('protocol_errors') or len(receipt.get('requests', [])) != 1:
@@ -1710,6 +1793,12 @@ def _native_retry_scoring_record(source, record, call, case, approved_policies=N
     private = call.get('private_artifacts', [])
     responses = [item for item in private if item['path'].endswith('.response.bin')]
     logs = [item for item in private if item['path'].endswith('.stderr.log')]
+    native_bytes = False
+    if not responses and len(logs) == 1:
+        responses = [dict(path=name, sha256=digest)
+                     for name, digest in call.get('artifact_sha256', {}).items()
+                     if name.endswith('.bin')]
+        native_bytes = True
     if len(responses) != 1 or len(logs) != 1 or not call.get('call_log'):
         reject()
     def read(binding):
@@ -1727,28 +1816,35 @@ def _native_retry_scoring_record(source, record, call, case, approved_policies=N
         if isinstance(event, dict) and str(event.get('event', '')).endswith('http_response_received'):
             events.append(event)
     log = json.loads(read(call['call_log']))
-    if (len(events) != 1 or type(events[0].get('status')) is not int
-            or log.get('output', {}).get('sha256') != call['content_sha256']
+    if (log.get('output', {}).get('sha256') != call['content_sha256']
             or log.get('timing', {}).get('elapsed_ms') != call['elapsed_ms']
+            or log.get('response', {}).get('status_code') != call.get('status_code')
             or type(log.get('timing', {}).get('deadline_overrun')) is not bool):
         reject()
-    payload = json.loads(native)
+    if not native_bytes and (len(events) != 1 or type(events[0].get('status')) is not int):
+        reject()
+    payload = native if native_bytes else json.loads(native)
     interface = receipt['requests'][0]['signature']['interface']
-    declaration = native_answer_projection(record['provider_type'], case, payload,
-        events[0]['status'], interface=interface, policy_version=version)
-    if (not declaration or declaration.get('content_format') != 'text'
-            or declaration.get('files') or declaration.get('source_format') == 'bytes'):
+    native_case = {**case, 'task_kind':case.get('task_kind', 'body'), 'track':case.get('track', 'web')}
+    declaration = native_answer_projection(record['provider_type'], native_case, payload,
+        call.get('status_code') if native_bytes else events[0]['status'],
+        interface=interface, policy_version=version)
+    if (not declaration or declaration.get('files')
+            or declaration.get('content_format') != ('utf8' if native_bytes else 'text')
+            or (declaration.get('source_format') == 'bytes') != native_bytes):
         reject()
     content, metadata = project_native_answer(payload, declaration)
     answer = read({'path':call['artifact_path'], 'sha256':call['content_sha256']})
     if content.encode('utf-8') != answer:
         reject()
-    fields = project_native_result_fields(payload, declaration, request_url=case['url'])
+    fields = project_native_result_fields(payload, declaration, request_url=case['url'],
+        diagnostic=read(logs[0]) if native_bytes else None)
     if fields['final_url'] != log.get('response', {}).get('final_url'):
         reject()
     metadata.update(native_answer_projection=declaration, native_route_receipt=receipt,
                     raw_response_sha256=responses[0]['sha256'])
-    require_native_answer_projection(content, metadata, native, request_url=case['url'], **fields)
+    require_native_answer_projection(content, metadata, native, request_url=case['url'],
+        diagnostic=read(logs[0]) if native_bytes else None, **fields)
     prior = {key:log['timing'][key] for key in ('deadline_overrun', 'deadline_budget_ms')}
     metrics = score_attempt(case, answer, ok=call['ok'], status_code=call.get('status_code'),
         metadata=metadata, previous_metrics=prior, **fields)
@@ -1869,7 +1965,7 @@ _public_answer_verdict.cache_clear = _clear_public_answer_cache
 def _record_public_views(source, record, case, approved_policies=None):
     """Use the shared post-score projection, retaining every original identity."""
     from harness.reporting.publication_privacy import project_evidence_view, auxiliary_public_evidence_bindings, call_log_authority_sha256
-    from lexbench_webfetch.scoring import SCORING_SOURCE_SHA256
+    from lexbench_webfetch.scoring import SCORING_SOURCE_SHA256, load_list_reference
     answers = {record['artifact_path']}
     # Native stdout may also be retained as an identical binary artifact.
     # Every such public alias needs the same verified answer projection.
@@ -1924,9 +2020,22 @@ def _record_public_views(source, record, case, approved_policies=None):
             if not calls:
                 raise ValueError('Changed retry answer requires its original scoring inputs')
             for call in calls:
+                if (call is not record and call.get('artifact_path') == record['artifact_path']
+                        and all(call.get(key) == record.get(key) for key in
+                                ('elapsed_ms', 'ok', 'status_code'))
+                        and call.get('call_log')
+                        and call['call_log'] == record.get('provider_metadata', {}).get('call_log')
+                        and call.get('content_sha256') == record['metrics']['content_sha256']):
+                    # The retry inventory also lists the authoritative final
+                    # physical call. Its complete current record is that call's
+                    # context, not a context borrowed from a different attempt.
+                    call = record
                 if call is not record and not all(key in call for key in
                         ('metrics', 'provider_metadata', 'title', 'final_url', 'ok', 'status_code')):
-                    call = _native_retry_scoring_record(source, record, call, case, approved_policies)
+                    try:
+                        call = _native_retry_scoring_record(source, record, call, case, approved_policies)
+                    except ValueError as exc:
+                        raise ValueError(f'{record["provider"]}/{case.get("id", record.get("case_id", "unknown"))}/{binding["path"]}: {exc}') from exc
                 kind = case.get('task_kind', 'body')
                 if call['metrics'].get('scoring_source_sha256') != SCORING_SOURCE_SHA256:
                     raise ValueError('Changed public answer requires its bound scoring version')
@@ -1937,6 +2046,7 @@ def _record_public_views(source, record, case, approved_policies=None):
                     context = json.dumps({'case': case, 'options': {
                         'ok': call['ok'], 'status_code': call.get('status_code'),
                         'metadata': metadata, 'previous_metrics': call['metrics'],
+                        'list_reference': load_list_reference(case, source),
                         'title': call.get('title'), 'final_url': call.get('final_url'),
                     }}, ensure_ascii=False, separators=(',', ':'))
                     if _public_answer_verdict(context, public, SCORING_SOURCE_SHA256) != before:
@@ -2383,6 +2493,8 @@ def _build_saved_matrix(spec_path: Path, output: Path, approved_policies: dict) 
                                  'reported_positions': len(model_rows)}
     if spec.get('presentation') == 'final':
         model['presentation'] = 'final'
+    if 'method_registry' in spec:
+        model['method_registry'] = deepcopy(spec['method_registry'])
     model['ranking'] = spec.get('ranking', 'diagnostic')
     if 'scope_notes' in spec:
         model['scope_notes'] = spec['scope_notes']
@@ -2889,6 +3001,8 @@ def _check_saved_matrix(output: Path, *, spec_path: Path | None = None, approved
                 except ValueError as exc:
                     raise ValueError(str(exc)+': '+relative) from exc
     model = _json(output / 'matrix.json')
+    if inputs is not None and model.get('method_registry') != inputs['spec'].get('method_registry'):
+        raise ValueError('Method registry differs from its bound presentation specification')
     if (any(row.get('public_evidence_views') for row in model['rows'])
             and not (output/'saved-composition.json').is_file()):
         raise ValueError('Frozen public views require a bound saved composition')
@@ -3267,6 +3381,8 @@ def _saved_renderer_projection(output, model, admission=None):
                        'presentation': {'ranking': 'saved_task_pass_rate' if final else model.get('ranking', 'diagnostic'),
                                         'combined_ranking': model.get('combined_ranking', True)}},
         'saved_matrix_scope': scope}
+    if 'method_registry' in model:
+        dataset['comparison']['method_registry'] = deepcopy(model['method_registry'])
     if 'scope_notes' in model:
         dataset['comparison']['presentation']['scope_notes'] = model['scope_notes']
     if model.get('descriptive_comparison'):
